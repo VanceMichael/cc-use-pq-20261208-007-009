@@ -4,6 +4,7 @@ import { Journal } from './desk/journal';
 import { briefing, exportCycle } from './desk/release';
 import { receive } from './desk/import';
 import { scanArchive } from './wire/archive';
+import { isCorrection, scanCorrection } from './wire/correction';
 
 export interface DeskHTTPOptions {
   directory: string;
@@ -90,20 +91,25 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
 }
 
 function receipts(url: URL, journal: Journal): Reply {
-  parameters(url, new Set(['district', 'digest', 'state', 'offset', 'limit']));
+  parameters(url, new Set(['district', 'digest', 'state', 'kind', 'offset', 'limit']));
   const district = url.searchParams.get('district');
   const digest = url.searchParams.get('digest');
   const state = url.searchParams.get('state');
+  const kind = url.searchParams.get('kind');
   if ((district !== null && !validDistrict(district)) || (digest !== null && !/^[0-9a-f]{64}$/u.test(digest))) {
     throw new HTTPError(400, '区段或归档指纹无效');
   }
   if (state !== null && state !== 'committed' && state !== 'blocked') {
     throw new HTTPError(400, '回执状态无效');
   }
+  if (kind !== null && kind !== 'archive' && kind !== 'correction') {
+    throw new HTTPError(400, '回执资料类别无效');
+  }
   const { offset, limit } = paging(url);
   const snapshot = journal.view();
   const matching = snapshot.receipts.filter(receipt => (district === null || receipt.district === district)
-    && (digest === null || receipt.digest === digest) && (state === null || receipt.state === state)).reverse();
+    && (digest === null || receipt.digest === digest) && (state === null || receipt.state === state)
+    && (kind === null || receipt.kind === kind)).reverse();
   const page = matching.slice(offset, offset + limit);
   return {
     status: 200,
@@ -154,10 +160,28 @@ async function upload(req: IncomingMessage, url: URL, journal: Journal): Promise
   parameters(url, new Set());
   const bytes = await readBody(req);
   if (url.pathname === '/inspect') {
+    if (isCorrection(bytes)) {
+      const scan = scanCorrection(bytes);
+      return {
+        status: scan.issues.some(issue => issue.terminal) ? 422 : 200,
+        body: {
+          kind: 'correction',
+          manifest: scan.manifest,
+          digest: scan.digest,
+          issues: scan.issues,
+          footprint: scan.footprint,
+          frames: scan.frames.map(frame => ({
+            frame: frame.frame, offset: frame.offset, action: frame.kind,
+            key: frame.key, type: frame.type,
+          })),
+        },
+      };
+    }
     const scan = scanArchive(bytes);
     return {
       status: scan.issues.some(issue => issue.terminal) ? 422 : 200,
       body: {
+        kind: 'archive',
         manifest: scan.manifest,
         digest: scan.digest,
         issues: scan.issues,

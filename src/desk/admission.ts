@@ -18,7 +18,7 @@ export interface Decision {
   frame: number;
   key: number;
   kind: Kind;
-  action: 'retained' | 'duplicate' | 'withheld';
+  action: 'retained' | 'duplicate' | 'withheld' | 'removed';
   reason: string;
 }
 
@@ -28,7 +28,7 @@ export interface Admission {
   blocked: Issue[];
 }
 
-const allowed: Record<Issuer, ReadonlySet<Kind>> = {
+export const allowed: Record<Issuer, ReadonlySet<Kind>> = {
   station: new Set(['tile']),
   survey: new Set(['tile', 'track']),
   dispatch: new Set(['advisory']),

@@ -1,20 +1,23 @@
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { InputError, isIssuer, LIMITS } from './model';
+import { Entry, InputError, isIssuer, Issuer, LIMITS } from './model';
 import { Journal } from './desk/journal';
 import { receive } from './desk/import';
 import { briefing, exportCycle } from './desk/release';
 import { compareCycles } from './desk/delta';
+import { planHandover } from './desk/correction';
 import { handover } from './fixtures';
 import { scanArchive } from './wire/archive';
+import { isCorrection, scanCorrection } from './wire/correction';
 
 const usage = [
   '海冰交接台',
   'fixture OUT                  写入一组离线示例归档',
   'inspect FILE                 查看清单、有效记录及记录错误',
-  'receive DESK FILE            接收归档并产生回执',
+  'receive DESK FILE            接收归档或更正包并产生回执',
   'brief DESK DISTRICT [MINUTE]  查询指定或最近周期的航迹通告',
   'export DESK DISTRICT ISSUER OUT [MINUTE]  输出单一来源归档',
+  'plan DESK DISTRICT ISSUER CYCLE CURRENT_JSON BASELINE_DIGEST OUT  按半量规则计划更正或全量交接',
   'compare DESK DISTRICT FROM TO 比较交接周期及冰量变化',
   'receipts DESK                查看已处理的归档回执',
 ].join('\n');
@@ -65,9 +68,22 @@ export function run(args: string[]): number {
     }
     case 'inspect': {
       expect(values, 1);
-      const scan = scanArchive(readArchive(values[0]));
+      const bytes = readArchive(values[0]);
+      if (isCorrection(bytes)) {
+        const scan = scanCorrection(bytes);
+        print({
+          kind: 'correction', manifest: scan.manifest, digest: scan.digest,
+          footprint: scan.footprint,
+          frames: scan.frames.map(frame => ({
+            frame: frame.frame, action: frame.kind, key: frame.key, type: frame.type,
+          })),
+          issues: scan.issues,
+        });
+        return scan.issues.some(issue => issue.terminal) ? 2 : 0;
+      }
+      const scan = scanArchive(bytes);
       print({
-        manifest: scan.manifest, digest: scan.digest, footprint: scan.footprint,
+        kind: 'archive', manifest: scan.manifest, digest: scan.digest, footprint: scan.footprint,
         frames: scan.entries.map(({ item, frame, offset }) => ({ kind: item.value.kind, key: item.key, frame, offset })),
         issues: scan.issues,
       });
@@ -98,6 +114,36 @@ export function run(args: string[]): number {
       expect(values, 4);
       print(compareCycles(new Journal(values[0]), values[1], Number(values[2]), Number(values[3])));
       return 0;
+    case 'plan': {
+      expect(values, 7);
+      const [desk, district, source, cycleText, currentPath, baselineDigest, output] = values;
+      if (!isIssuer(source)) throw new InputError('交接来源类型无效');
+      const cycle = Number(cycleText);
+      if (!/^[1-9][0-9]{0,9}$/u.test(cycleText)) throw new InputError('周期分钟无效');
+      const current = JSON.parse(readFileSync(currentPath, 'utf8')) as Entry[];
+      if (!Array.isArray(current)) throw new InputError('当前记录应为条目数组');
+      const ledger = new Journal(desk).view();
+      const snapshot = ledger.cycles.find(item => item.district === district && item.cycle === cycle);
+      const baselineEntries = (snapshot?.entries ?? [])
+        .filter(item => item.issuer === source)
+        .map(item => item.entry);
+      const plan = planHandover({
+        manifest: { district, issuer: source as Issuer, cycle },
+        baselineEntries,
+        currentEntries: current,
+        baselineDigest,
+      });
+      writeFileSync(output, plan.bytes, { flag: 'wx' });
+      print({
+        mode: plan.mode, reason: plan.reason, path: output,
+        bytes: plan.bytes.length, fullBytes: plan.fullBytes.length,
+        correctionBytes: plan.correctionBytes.length,
+        changes: plan.changes.map(change => change.remove
+          ? { action: 'delete', ...change.remove }
+          : { action: 'upsert', key: change.item?.key, kind: change.item?.value.kind }),
+      });
+      return 0;
+    }
     case 'receipts':
       expect(values, 1);
       print(new Journal(values[0]).view().receipts);

@@ -101,7 +101,11 @@ export function encodeArchive(manifest: Manifest, entries: Entry[], compress = t
   return writer.finish();
 }
 
-function rawPayload(payload: Buffer, flags: number, expected: number): Buffer {
+export function decodeFrameBody(payload: Buffer, flags: number, expected: number): Buffer {
+  return rawPayload(payload, flags, expected);
+}
+
+export function rawPayload(payload: Buffer, flags: number, expected: number): Buffer {
   if (expected < 2 || expected > LIMITS.expandedFrameBytes) {
     throw new WireError('expanded-size', '记录声明的展开体积超出上限');
   }

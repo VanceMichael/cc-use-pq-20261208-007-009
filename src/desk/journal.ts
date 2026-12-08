@@ -1,7 +1,7 @@
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { assertEntry, Footprint, integerIn, isIssuer, LIMITS, validDistrict } from '../model';
+import { assertEntry, Footprint, integerIn, isIssuer, Issuer, LIMITS, validDistrict } from '../model';
 import { Issue } from '../wire/archive';
 import { Cycle, Decision, entryID } from './admission';
 
@@ -9,6 +9,9 @@ export interface Receipt {
   digest: string;
   district: string;
   cycle: number;
+  issuer?: Issuer;
+  kind?: 'archive' | 'correction';
+  baselineDigest?: string;
   state: 'committed' | 'blocked';
   decisions: Decision[];
   issues: Issue[];
@@ -16,11 +19,18 @@ export interface Receipt {
   receivedAt: string;
 }
 
+export interface StreamHead {
+  digest: string;
+  kind: 'archive' | 'correction';
+  updatedAt: string;
+}
+
 export interface Ledger {
   version: 1;
   sequence: number;
   cycles: Cycle[];
   receipts: Receipt[];
+  streams?: Record<string, StreamHead>;
 }
 
 const LEDGER_BYTES = 24 * 1024 * 1024;
@@ -29,7 +39,7 @@ const RECEIPTS = 512;
 const DIGEST = /^[a-f0-9]{64}$/u;
 
 function blankLedger(): Ledger {
-  return { version: 1, sequence: 0, cycles: [], receipts: [] };
+  return { version: 1, sequence: 0, cycles: [], receipts: [], streams: {} };
 }
 
 function assertStored(value: unknown): asserts value is Ledger {
@@ -64,10 +74,27 @@ function assertStored(value: unknown): asserts value is Ledger {
         || !validDistrict(receipt.district) || !integerIn(receipt.cycle, 1, LIMITS.maxMinute)
         || !['committed', 'blocked'].includes(receipt.state)
         || !Array.isArray(receipt.issues) || !Array.isArray(receipt.decisions)
-        || !receipt.footprint || typeof receipt.receivedAt !== 'string') {
+        || !receipt.footprint || typeof receipt.receivedAt !== 'string'
+        || (receipt.issuer !== undefined && !isIssuer(receipt.issuer))
+        || (receipt.kind !== undefined && !['archive', 'correction'].includes(receipt.kind))
+        || (receipt.baselineDigest !== undefined && !DIGEST.test(receipt.baselineDigest))) {
       throw new Error('台账接收回执无效');
     }
     receipts.add(receipt.digest);
+  }
+  if (state.streams !== undefined) {
+    if (typeof state.streams !== 'object' || state.streams === null || Array.isArray(state.streams)) {
+      throw new Error('台账来源流结构无效');
+    }
+    for (const [key, head] of Object.entries(state.streams)) {
+      const parts = key.split('|');
+      if (parts.length !== 3 || !validDistrict(parts[0]) || !isIssuer(parts[1])
+          || !integerIn(Number(parts[2]), 1, LIMITS.maxMinute)
+          || !head || !DIGEST.test(head.digest) || !['archive', 'correction'].includes(head.kind)
+          || typeof head.updatedAt !== 'string') {
+        throw new Error('台账来源流凭据无效');
+      }
+    }
   }
 }
 
@@ -150,6 +177,25 @@ export function storeCycle(ledger: Ledger, cycle: Cycle): void {
 export function addReceipt(ledger: Ledger, receipt: Receipt): void {
   if (ledger.receipts.length >= RECEIPTS) throw new Error('台账已达到回执存储上限');
   ledger.receipts.push(receipt);
+}
+
+export function streamKeyFor(district: string, issuer: Issuer, cycle: number): string {
+  return district + '|' + issuer + '|' + cycle;
+}
+
+export function getStreamHead(ledger: Ledger, district: string, issuer: Issuer, cycle: number): StreamHead | undefined {
+  return ledger.streams?.[streamKeyFor(district, issuer, cycle)];
+}
+
+export function advanceStream(
+  ledger: Ledger,
+  district: string,
+  issuer: Issuer,
+  cycle: number,
+  head: StreamHead,
+): void {
+  if (!ledger.streams) ledger.streams = {};
+  ledger.streams[streamKeyFor(district, issuer, cycle)] = head;
 }
 
 export interface Edit<T> {
